@@ -161,7 +161,7 @@ const LANGS = [
   {n:"Hausa",              nat:"Hausa",              t:"ha",    s:null,          v:null},
 ];
 
-const VERSION = "v3 (Dec 14)";
+const VERSION = "v4 (Dec 14)";
 const $ = id => document.getElementById(id);
 const DBG = [];
 function dbg(m){
@@ -334,10 +334,20 @@ if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => speechS
    never reports "ended" (common on iPhone) can't lock the buttons. */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, session = 0, finishCurrent = null;
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let iosRec = null;   // iPhone Safari works best when one recognizer is reused
+if (IOS) {
+  // Reading aloud can leave Safari's microphone unusable, so it starts off on iPhone
+  let pref = null; try { pref = localStorage.getItem("pc-speak"); } catch(e){}
+  $("autoSpeak").checked = pref === "1";
+}
+$("autoSpeak").addEventListener("change", e => { try { localStorage.setItem("pc-speak", e.target.checked ? "1" : "0"); } catch(x){} });
 
 function resetMic(){
   document.querySelectorAll(".mic").forEach(b => b.classList.remove("listening"));
-  if (rec){ const r = rec; rec = null; try { r.onend = r.onresult = r.onerror = null; r.abort(); } catch(e){} }
+  if (rec){ const r = rec; rec = null;
+    try { r.onend = r.onresult = r.onerror = r.onstart = r.onaudiostart = r.onspeechstart = null; } catch(e){}
+    try { IOS ? r.stop() : r.abort(); } catch(e){} }
 }
 
 function listen(who, btn){
@@ -351,8 +361,8 @@ function listen(who, btn){
   if ("speechSynthesis" in window) speechSynthesis.cancel();   // free the audio for the mic
 
   const my = ++session;
-  let finalText = "", interimText = "", done = false, quietTimer, maxTimer;
-  const r = new SR();
+  let finalText = "", interimText = "", done = false, gotResult = false, quietTimer, maxTimer, noResultTimer;
+  const r = IOS ? (iosRec || (iosRec = new SR())) : new SR();
   rec = r;
   r.lang = code; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
   btn.classList.add("listening");
@@ -360,15 +370,17 @@ function listen(who, btn){
 
   function finish(){
     if (done || my !== session) return;
-    done = true; clearTimeout(quietTimer); clearTimeout(maxTimer);
+    done = true; clearTimeout(quietTimer); clearTimeout(maxTimer); clearTimeout(noResultTimer);
     const text = (finalText + " " + interimText).trim();
     dbg("turn " + my + " finished, heard " + text.length + " characters");
     resetMic(); finishCurrent = null;
     if (text){ statusEl.textContent = ""; handle(who, text); }
+    else if (!gotResult) setStatus("Voice didn't come through. Try again, or type (the keyboard's 🎤 key also works).");
   }
   finishCurrent = finish;
 
   r.onresult = e => {
+    gotResult = true; clearTimeout(noResultTimer);
     interimText = "";
     for (let i = e.resultIndex; i < e.results.length; i++){
       if (e.results[i].isFinal) finalText += e.results[i][0].transcript + " ";
@@ -390,12 +402,18 @@ function listen(who, btn){
     finish(); setStatus(m);
   };
   r.onend = () => { dbg("mic ended"); finish(); };
-  maxTimer = setTimeout(finish, 30000);                 // hard stop after 30 s
+  maxTimer = setTimeout(finish, 30000);
+  noResultTimer = setTimeout(() => { dbg("no words heard in 8 s"); finish(); }, 8000);                 // hard stop after 30 s
   r.onstart = () => dbg("mic started (" + code + ")");
   r.onaudiostart = () => dbg("mic hearing audio");
   r.onspeechstart = () => dbg("speech detected");
   dbg("mic start requested, turn " + my);
-  try { r.start(); } catch(e){ dbg("mic start threw: " + e.message); resetMic(); finishCurrent = null; setStatus("Couldn't start the microphone. Try again."); }
+  try { r.start(); } catch(e){
+    if (IOS && !done){ dbg("mic start threw, retrying: " + e.message);
+      try { r.stop(); } catch(x){}
+      setTimeout(() => { try { r.start(); } catch(x){ dbg("retry failed: " + x.message); resetMic(); finishCurrent = null; setStatus("Couldn't start the microphone. Try again."); } }, 300);
+      return; }
+    dbg("mic start threw: " + e.message); resetMic(); finishCurrent = null; setStatus("Couldn't start the microphone. Try again."); }
 }
 
 $("micStaff").onclick = e => listen("staff", e.currentTarget);
