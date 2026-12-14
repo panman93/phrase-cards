@@ -161,7 +161,9 @@ const LANGS = [
   {n:"Hausa",              nat:"Hausa",              t:"ha",    s:null,          v:null},
 ];
 
-const VERSION = "v4 (Dec 14)";
+const VERSION = "v5 (Dec 14)";
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const $ = id => document.getElementById(id);
 const DBG = [];
 function dbg(m){
@@ -179,9 +181,8 @@ sel.innerHTML = '<option value="">Choose a language…</option>' +
   LANGS.map((l,i)=>`<option value="${i}">${l.n} — ${l.nat}</option>`).join("");
 try { const saved = localStorage.getItem("pc-lang"); if (saved !== null && LANGS[saved]) sel.value = saved; } catch(e){}
 sel.addEventListener("change", setLang);
-setLang();
 
-async function setLang(){
+async function setLang(skipGreeting){
   lang = sel.value === "" ? null : LANGS[+sel.value];
   try { localStorage.setItem("pc-lang", sel.value); } catch(e){}
   const pi = $("patientInput");
@@ -191,6 +192,7 @@ async function setLang(){
   pi.placeholder = `${lang.nat}…`;
   // Show the patient an instruction in their own language
   const inst = "Hello. Press the orange button and speak in your language. I will see your words in English.";
+  if (skipGreeting === true) return;
   showBig("…", lang);
   try {
     const t = await translate(inst, "en", lang.t);
@@ -256,6 +258,7 @@ async function handle(who, text){
   const from = who === "staff" ? "en" : L.t;
   const to   = who === "staff" ? L.t  : "en";
   const el = addMsg(who, text, "Translating…", L);
+  pending++;
   try {
     const tr = await translate(text, from, to);
     el.querySelector(".tr").textContent = tr;
@@ -267,17 +270,19 @@ async function handle(who, text){
         const d = document.createElement("div"); d.className = "back";
         d.textContent = "Check — back to English: " + b;
         el.insertBefore(d, el.querySelector(".acts"));
-      }).catch(()=>{});
+      }).catch(()=>{}).finally(() => { pending--; maybeReload(); });
+      pending++;
     } else {
       showBig(tr, null, "Patient said");
       speak(tr, "en-US");
     }
     el.querySelector(".acts").hidden = false;
-    el.querySelector(".say").onclick = () => speak(tr, who==="staff" ? L.v : "en-US", true);
+    const say = el.querySelector(".say"); say.dataset.text = tr; say.dataset.code = who==="staff" ? (L.v||"") : "en-US";
   } catch(e) {
     el.classList.add("err");
     el.querySelector(".tr").textContent = "Couldn't translate. Check the internet connection and try again.";
   }
+  pending--; maybeReload();
   log.scrollTop = log.scrollHeight;
 }
 
@@ -329,13 +334,47 @@ function speak(text, code, force){
 }
 if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices();
 
+/* ---------- iPhone workaround ----------
+   Safari on iPhone only returns words for the FIRST voice turn after the page loads.
+   So after each voice turn, once translating and reading aloud are done, the page
+   quietly reloads itself and puts the conversation back (kept only in this tab,
+   cleared when the tab is closed). */
+let pending = 0, needsReload = false;
+function maybeReload(){
+  if (!IOS || !needsReload || pending > 0 || rec) return;
+  if ("speechSynthesis" in window && (speechSynthesis.speaking || speechSynthesis.pending)) { setTimeout(maybeReload, 400); return; }
+  needsReload = false;
+  try {
+    sessionStorage.setItem("pc-state", JSON.stringify({
+      log: log.innerHTML, big: bigText.textContent, bigDir: bigText.dir,
+      bigEmpty: bigText.classList.contains("empty"), label: $("bigLabel").textContent,
+      status: statusEl.textContent, dbg: DBG.slice(-40), y: log.scrollTop
+    }));
+  } catch(e){ dbg("couldn't save state: " + e.message); return; }
+  dbg("reloading to reset Safari's microphone");
+  location.reload();
+}
+function restoreState(){
+  let st = null;
+  try { st = JSON.parse(sessionStorage.getItem("pc-state") || "null"); sessionStorage.removeItem("pc-state"); } catch(e){}
+  if (!st) return false;
+  log.innerHTML = st.log;
+  bigText.textContent = st.big; bigText.dir = st.bigDir || "ltr";
+  bigText.classList.toggle("empty", !!st.bigEmpty);
+  $("bigLabel").textContent = st.label;
+  (st.dbg||[]).forEach(l => DBG.push(l)); dbg("restored after reload");
+  if (st.status) setStatus(st.status);
+  requestAnimationFrame(() => log.scrollTop = log.scrollHeight);
+  return true;
+}
+log.addEventListener("click", e => {
+  const b = e.target.closest(".say"); if (b && b.dataset.text) speak(b.dataset.text, b.dataset.code, true);
+});
+
 /* ---------- speech recognition ----------
    A brand-new recognizer every time, with safety timers, so a recognizer that
    never reports "ended" (common on iPhone) can't lock the buttons. */
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, session = 0, finishCurrent = null;
-const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-let iosRec = null;   // iPhone Safari works best when one recognizer is reused
 if (IOS) {
   // Reading aloud can leave Safari's microphone unusable, so it starts off on iPhone
   let pref = null; try { pref = localStorage.getItem("pc-speak"); } catch(e){}
@@ -347,7 +386,7 @@ function resetMic(){
   document.querySelectorAll(".mic").forEach(b => b.classList.remove("listening"));
   if (rec){ const r = rec; rec = null;
     try { r.onend = r.onresult = r.onerror = r.onstart = r.onaudiostart = r.onspeechstart = null; } catch(e){}
-    try { IOS ? r.stop() : r.abort(); } catch(e){} }
+    try { r.abort(); } catch(e){} }
 }
 
 function listen(who, btn){
@@ -362,7 +401,7 @@ function listen(who, btn){
 
   const my = ++session;
   let finalText = "", interimText = "", done = false, gotResult = false, quietTimer, maxTimer, noResultTimer;
-  const r = IOS ? (iosRec || (iosRec = new SR())) : new SR();
+  const r = new SR();
   rec = r;
   r.lang = code; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
   btn.classList.add("listening");
@@ -374,6 +413,7 @@ function listen(who, btn){
     const text = (finalText + " " + interimText).trim();
     dbg("turn " + my + " finished, heard " + text.length + " characters");
     resetMic(); finishCurrent = null;
+    if (IOS){ needsReload = true; setTimeout(maybeReload, 50); }
     if (text){ statusEl.textContent = ""; handle(who, text); }
     else if (!gotResult) setStatus("Voice didn't come through. Try again, or type (the keyboard's 🎤 key also works).");
   }
@@ -433,6 +473,9 @@ $("clear").onclick = () => {
   $("bigLabel").textContent = "For the patient";
   if ("speechSynthesis" in window) speechSynthesis.cancel();
 };
+
+/* start-up (last, so everything above exists) */
+setLang(restoreState());
 </script>
 </body>
 </html>
