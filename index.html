@@ -100,6 +100,8 @@
     <span id="status" role="status"></span>
     <button id="clear">Clear</button>
   </div>
+  <div class="tools"><span id="ver"></span><button id="dbgBtn">Details</button></div>
+  <pre id="dbgLog" hidden style="max-height:30vh;overflow:auto;font-size:11px;background:#f1f4f4;border:1px solid var(--line);border-radius:8px;padding:6px;margin:6px 0 0;white-space:pre-wrap"></pre>
 </footer>
 
 <script>
@@ -159,7 +161,16 @@ const LANGS = [
   {n:"Hausa",              nat:"Hausa",              t:"ha",    s:null,          v:null},
 ];
 
+const VERSION = "v3 (Dec 14)";
 const $ = id => document.getElementById(id);
+const DBG = [];
+function dbg(m){
+  const t = new Date().toTimeString().slice(0,8);
+  DBG.push(t + "  " + m); if (DBG.length > 60) DBG.shift();
+  const p = document.getElementById("dbgLog"); if (p) p.textContent = DBG.slice().reverse().join("\n");
+}
+window.addEventListener("error", e => dbg("JS error: " + e.message));
+window.addEventListener("unhandledrejection", e => dbg("JS error: " + (e.reason && e.reason.message || e.reason)));
 const sel = $("lang"), log = $("log"), bigText = $("bigText"), statusEl = $("status");
 let lang = null;
 
@@ -188,26 +199,38 @@ async function setLang(){
 }
 
 /* ---------- translation (free, no key) ---------- */
+function fetchT(url, ms=8000){
+  const c = new AbortController(); const t = setTimeout(()=>c.abort(), ms);
+  return fetch(url, {signal:c.signal, cache:"no-store"}).finally(()=>clearTimeout(t));
+}
+async function viaGoogle(text, from, to){
+  const url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
+    `&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
+  const r = await fetchT(url);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  const out = (j[0]||[]).map(p => p && p[0] || "").join("").trim();
+  if (!out) throw new Error("empty");
+  return out;
+}
+async function viaMyMemory(text, from, to){
+  const f = from==="iw"?"he":from, t = to==="iw"?"he":to;
+  const url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(text) +
+    "&langpair=" + encodeURIComponent(f + "|" + t);
+  const r = await fetchT(url);
+  const j = await r.json();
+  const out = j && j.responseData && j.responseData.translatedText;
+  if (!out || +j.responseStatus >= 400) throw new Error("status " + (j && j.responseStatus));
+  return out;
+}
 async function translate(text, from, to){
-  try {
-    const url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
-      `&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
-    const r = await fetch(url);
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const j = await r.json();
-    const out = (j[0]||[]).map(p => p[0]).join("").trim();
-    if (!out) throw new Error("empty");
-    return out;
-  } catch (e) {
-    // Fallback: MyMemory free API
-    const url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(text) +
-      "&langpair=" + encodeURIComponent((from==="iw"?"he":from) + "|" + (to==="iw"?"he":to));
-    const r = await fetch(url);
-    const j = await r.json();
-    const out = j && j.responseData && j.responseData.translatedText;
-    if (!out || j.responseStatus >= 400) throw new Error("Both translation services failed");
-    return out;
+  for (const [name, fn, tries] of [["google", viaGoogle, 2], ["mymemory", viaMyMemory, 1]]){
+    for (let i = 0; i < tries; i++){
+      try { const out = await fn(text, from, to); dbg(`translate ${from}->${to} ok (${name})`); return out; }
+      catch(e){ dbg(`translate ${from}->${to} FAILED (${name}): ${e.message || e.name}`); if (i+1 < tries) await new Promise(r=>setTimeout(r,600)); }
+    }
   }
+  throw new Error("Both translation services failed");
 }
 
 /* ---------- identifier check ---------- */
@@ -223,6 +246,7 @@ function looksLikePHI(t){
 async function handle(who, text){
   text = (text||"").trim();
   if (!text) return;
+  dbg("translating " + who + " turn (" + text.length + " chars)");
   if (!lang){ setStatus("Choose the patient's language first."); sel.focus(); return; }
   if (looksLikePHI(text) &&
       !confirm("This may include a date, number or other identifier.\n\nThe translation service is not HIPAA-compliant. Send it anyway?")) {
@@ -297,7 +321,9 @@ function speak(text, code, force){
   const u = new SpeechSynthesisUtterance(text);
   u.lang = code; if (v) u.voice = v; u.rate = 0.92;
   currentUtt = u;
-  u.onend = u.onerror = () => { if (currentUtt === u) currentUtt = null; };
+  u.onstart = () => dbg("speaking (" + code + ")");
+  u.onend = () => { dbg("done speaking"); if (currentUtt === u) currentUtt = null; };
+  u.onerror = e => { dbg("speech error: " + e.error); if (currentUtt === u) currentUtt = null; };
   // Chrome drops a speak() issued right after cancel(); a short pause avoids that
   setTimeout(() => { speechSynthesis.resume(); speechSynthesis.speak(u); }, 120);
 }
@@ -315,7 +341,9 @@ function resetMic(){
 }
 
 function listen(who, btn){
+  dbg("tap " + who + (rec ? " (while listening)" : ""));
   if (rec && finishCurrent){ finishCurrent(); return; }  // tap again = done talking
+  if (rec) resetMic();                                  // leftover recognizer: clear it
   if (!lang){ setStatus("Choose the patient's language first."); sel.focus(); return; }
   const code = who === "staff" ? "en-US" : lang.s;
   if (!SR){ setStatus("Voice input isn't supported in this browser. Use Chrome or Safari, or type."); return; }
@@ -334,6 +362,7 @@ function listen(who, btn){
     if (done || my !== session) return;
     done = true; clearTimeout(quietTimer); clearTimeout(maxTimer);
     const text = (finalText + " " + interimText).trim();
+    dbg("turn " + my + " finished, heard " + text.length + " characters");
     resetMic(); finishCurrent = null;
     if (text){ statusEl.textContent = ""; handle(who, text); }
   }
@@ -350,6 +379,7 @@ function listen(who, btn){
     quietTimer = setTimeout(finish, 2500);              // 2.5 s of silence = finished
   };
   r.onerror = e => {
+    dbg("mic error: " + e.error);
     if (e.error === "aborted") return;
     const m = {"not-allowed":"Microphone blocked. Allow mic access for this site.",
                "service-not-allowed":"Microphone blocked. Allow mic access for this site.",
@@ -359,9 +389,13 @@ function listen(who, btn){
                "network":"Voice input needs an internet connection."}[e.error] || ("Voice input error: " + e.error);
     finish(); setStatus(m);
   };
-  r.onend = finish;
+  r.onend = () => { dbg("mic ended"); finish(); };
   maxTimer = setTimeout(finish, 30000);                 // hard stop after 30 s
-  try { r.start(); } catch(e){ resetMic(); setStatus("Couldn't start the microphone. Try again."); }
+  r.onstart = () => dbg("mic started (" + code + ")");
+  r.onaudiostart = () => dbg("mic hearing audio");
+  r.onspeechstart = () => dbg("speech detected");
+  dbg("mic start requested, turn " + my);
+  try { r.start(); } catch(e){ dbg("mic start threw: " + e.message); resetMic(); finishCurrent = null; setStatus("Couldn't start the microphone. Try again."); }
 }
 
 $("micStaff").onclick = e => listen("staff", e.currentTarget);
@@ -373,6 +407,8 @@ for (const [id, who] of [["typeStaff","staff"],["typePatient","patient"]]){
     handle(who, inp.value); inp.value = ""; inp.blur();
   });
 }
+$("ver").textContent = "Version " + VERSION;
+$("dbgBtn").onclick = () => { const p = $("dbgLog"); p.hidden = !p.hidden; dbg("browser: " + navigator.userAgent.slice(0,120)); };
 $("clear").onclick = () => {
   log.innerHTML = '<div class="empty-log" id="emptyLog">Cleared.</div>';
   bigText.textContent = "Tap a microphone and speak."; bigText.classList.add("empty");
